@@ -316,126 +316,54 @@ pub trait RoomServiceClient: Send + Sync {
     async fn get_participant(&self, room: &str, identity: &str) -> Result<(), RoomServiceError>;
 }
 
-/// Converts a LiveKit URL to its HTTP form: ws:// becomes http://, wss://
-/// becomes https://; anything else passes through unchanged.
-pub(crate) fn to_http_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("ws://") {
-        format!("http://{rest}")
-    } else if let Some(rest) = url.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else {
-        url.to_owned()
-    }
-}
-
-/// The real [`RoomServiceClient`].
-///
-/// TODO(upstream): livekit-api's `RoomClient` builds request URLs with
-/// `url.set_path(...)`, which strips any reverse-proxy path prefix in
-/// LIVEKIT_URL, and it does not convert ws/wss schemes for HTTP calls. The
-/// two RoomService Twirp calls are therefore issued directly here; the SDK
-/// is still used for access tokens and webhook verification.
+/// The real [`RoomServiceClient`], backed by the LiveKit server SDK's
+/// [`RoomClient`](livekit_api::services::room::RoomClient).
 struct LiveKitRoomServiceClient {
-    /// The http(s) base URL, possibly carrying a path prefix.
-    host: String,
-    api_key: String,
-    api_secret: String,
-    /// Whether to skip TLS certificate verification
-    /// (LIVEKIT_INSECURE_SKIP_VERIFY_TLS).
-    skip_verify_tls: bool,
+    client: livekit_api::services::room::RoomClient,
 }
 
 impl LiveKitRoomServiceClient {
-    fn new(url: &str, api_key: &str, api_secret: &str, skip_verify_tls: bool) -> Self {
+    fn new(url: &str, api_key: &str, api_secret: &str) -> Self {
         Self {
-            host: to_http_url(url),
-            api_key: api_key.to_owned(),
-            api_secret: api_secret.to_owned(),
-            skip_verify_tls,
+            client: livekit_api::services::room::RoomClient::with_api_key(url, api_key, api_secret),
         }
     }
+}
 
-    /// Issues one Twirp RoomService call, preserving any path prefix in the
-    /// host URL.
-    async fn twirp_call<Req: prost::Message, Resp: prost::Message + Default>(
-        &self,
-        method: &str,
-        grants: livekit_api::access_token::VideoGrants,
-        request: Req,
-    ) -> Result<Resp, RoomServiceError> {
-        let url = format!(
-            "{}/twirp/livekit.RoomService/{method}",
-            self.host.trim_end_matches('/')
-        );
-        let token =
-            livekit_api::access_token::AccessToken::with_api_key(&self.api_key, &self.api_secret)
-                .with_grants(grants)
-                .to_jwt()
-                .map_err(|e| RoomServiceError::Other(e.to_string()))?;
+/// Maps a LiveKit SDK service error onto [`RoomServiceError`], preserving the
+/// not-found case that callers use to detect an absent participant.
+fn map_room_service_error(err: livekit_api::services::ServiceError) -> RoomServiceError {
+    use livekit_api::services::{ServerError, ServerErrorCode};
 
-        let resp = http_client(self.skip_verify_tls)
-            .post(&url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(http::header::CONTENT_TYPE, "application/protobuf")
-            .body(request.encode_to_vec())
-            .send()
-            .await
-            .map_err(|e| {
-                RoomServiceError::Other(format!(
-                    "failed to execute the request: {}",
-                    error_chain(&e)
-                ))
-            })?;
-
-        if resp.status() == http::StatusCode::OK {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| RoomServiceError::Other(e.to_string()))?;
-            Resp::decode(bytes).map_err(|e| RoomServiceError::Other(format!("prost error: {e}")))
-        } else {
-            // Twirp errors carry a JSON body of the shape {"code": ..., "msg": ...}.
-            #[derive(Deserialize)]
-            struct TwirpErrorBody {
-                #[serde(default)]
-                code: String,
-                #[serde(default)]
-                msg: String,
-            }
-            let status = resp.status().as_u16();
-            let body: TwirpErrorBody = resp.json().await.unwrap_or(TwirpErrorBody {
-                code: String::new(),
-                msg: String::new(),
-            });
-            let message = format!("twirp error (status {status}): {}: {}", body.code, body.msg);
-            if body.code == "not_found" {
-                Err(RoomServiceError::NotFound(message))
-            } else {
-                Err(RoomServiceError::Other(message))
-            }
-        }
+    let not_found = matches!(
+        &err,
+        livekit_api::services::ServiceError::Twirp(ServerError::Twirp(code))
+            if code.code == ServerErrorCode::NOT_FOUND
+    );
+    let message = err.to_string();
+    if not_found {
+        RoomServiceError::NotFound(message)
+    } else {
+        RoomServiceError::Other(message)
     }
 }
 
 #[async_trait]
 impl RoomServiceClient for LiveKitRoomServiceClient {
     async fn create_room(&self, params: CreateRoomParams) -> Result<RoomInfo, RoomServiceError> {
-        let room: livekit_protocol::Room = self
-            .twirp_call(
-                "CreateRoom",
-                livekit_api::access_token::VideoGrants {
-                    room_create: true,
-                    ..Default::default()
-                },
-                livekit_protocol::CreateRoomRequest {
-                    name: params.name.clone(),
+        let room = self
+            .client
+            .create_room(
+                &params.name,
+                livekit_api::services::room::CreateRoomOptions {
                     empty_timeout: params.empty_timeout,
                     departure_timeout: params.departure_timeout,
                     max_participants: params.max_participants,
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+            .map_err(map_room_service_error)?;
         Ok(RoomInfo {
             sid: room.sid,
             creation_time: room.creation_time,
@@ -443,21 +371,10 @@ impl RoomServiceClient for LiveKitRoomServiceClient {
     }
 
     async fn get_participant(&self, room: &str, identity: &str) -> Result<(), RoomServiceError> {
-        let _: livekit_protocol::ParticipantInfo = self
-            .twirp_call(
-                "GetParticipant",
-                livekit_api::access_token::VideoGrants {
-                    room_admin: true,
-                    room: room.to_owned(),
-                    ..Default::default()
-                },
-                livekit_protocol::RoomParticipantIdentity {
-                    room: room.to_owned(),
-                    identity: identity.to_owned(),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        self.client
+            .get_participant(room, identity)
+            .await
+            .map_err(map_room_service_error)?;
         Ok(())
     }
 }
@@ -594,9 +511,9 @@ impl std::fmt::Display for JoinedSubject<'_> {
 /// method implementations; tests override individual methods.
 #[async_trait]
 pub trait Deps: Send + Sync {
-    /// Whether outbound TLS connections skip certificate verification
-    /// (LIVEKIT_INSECURE_SKIP_VERIFY_TLS). Honored by every HTTPS client the
-    /// service creates.
+    /// Whether outbound TLS connections to Matrix homeservers skip
+    /// certificate verification (LIVEKIT_INSECURE_SKIP_VERIFY_TLS). LiveKit
+    /// SDK requests always verify certificates.
     fn skip_verify_tls(&self) -> bool {
         false
     }
@@ -608,12 +525,7 @@ pub trait Deps: Send + Sync {
         key: &str,
         secret: &str,
     ) -> Arc<dyn RoomServiceClient> {
-        Arc::new(LiveKitRoomServiceClient::new(
-            url,
-            key,
-            secret,
-            self.skip_verify_tls(),
-        ))
+        Arc::new(LiveKitRoomServiceClient::new(url, key, secret))
     }
 
     /// Resolves the Client-Server API base URL for a server name via
@@ -3261,221 +3173,6 @@ mod tests {
             deps.participant_exists(&auth, &room, &identity)
                 .await
                 .is_err()
-        );
-    }
-
-    // ── real Twirp room-service client ────────────────────────────────────────
-    // Regression tests for the divergences from livekit-api's RoomClient:
-    // a path prefix in LIVEKIT_URL must be preserved and ws/wss schemes must
-    // be converted for HTTP service calls.
-
-    #[test]
-    fn test_to_http_url() {
-        for (input, want) in [
-            ("ws://host:7880", "http://host:7880"),
-            ("wss://host/livekit/sfu", "https://host/livekit/sfu"),
-            ("http://host", "http://host"),
-            ("https://host/prefix", "https://host/prefix"),
-        ] {
-            assert_eq!(to_http_url(input), want);
-        }
-    }
-
-    /// Captures one Twirp request (path + Authorization header) and returns a
-    /// canned protobuf response.
-    async fn spawn_twirp_server(
-        response: Vec<u8>,
-        status: http::StatusCode,
-    ) -> (TestHttpServer, Arc<Mutex<(String, String)>>) {
-        let captured: Arc<Mutex<(String, String)>> = Arc::new(Mutex::new(Default::default()));
-        let captured_clone = captured.clone();
-        let router = Router::new().route(
-            "/{*path}",
-            any(move |req: Request| {
-                let captured = captured_clone.clone();
-                let response = response.clone();
-                async move {
-                    let auth = req
-                        .headers()
-                        .get(http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default()
-                        .to_owned();
-                    *captured.lock().unwrap() = (req.uri().path().to_owned(), auth);
-                    http::Response::builder()
-                        .status(status)
-                        .header(http::header::CONTENT_TYPE, "application/protobuf")
-                        .body(axum::body::Body::from(response))
-                        .unwrap()
-                }
-            }),
-        );
-        let server = spawn_http_server(router).await;
-        (server, captured)
-    }
-
-    /// Verifies that a reverse-proxy path prefix in LIVEKIT_URL is preserved
-    /// by RoomService calls and that a ws:// URL is converted to http://.
-    #[tokio::test]
-    async fn test_room_service_client_preserves_url_path_prefix() {
-        use prost::Message;
-        let room = livekit_protocol::Room {
-            sid: "room-sid-1".into(),
-            creation_time: 42,
-            ..Default::default()
-        };
-        let (server, captured) =
-            spawn_twirp_server(room.encode_to_vec(), http::StatusCode::OK).await;
-
-        // ws scheme + path prefix, as configured for reverse-proxied setups.
-        let lk_url = format!("ws{}/livekit/sfu", server.url.strip_prefix("http").unwrap());
-        let client = RealDeps::default().new_room_service_client(&lk_url, "devkey", "secret");
-        let info = client
-            .create_room(CreateRoomParams {
-                name: "room".into(),
-                empty_timeout: 300,
-                departure_timeout: 20,
-                max_participants: 0,
-            })
-            .await
-            .expect("create_room failed");
-        assert_eq!(info.sid, "room-sid-1");
-        assert_eq!(info.creation_time, 42);
-
-        let (path, auth) = captured.lock().unwrap().clone();
-        assert_eq!(
-            path, "/livekit/sfu/twirp/livekit.RoomService/CreateRoom",
-            "path prefix must be preserved"
-        );
-        assert!(
-            auth.starts_with("Bearer "),
-            "expected Bearer token, got {auth:?}"
-        );
-    }
-
-    /// Verifies that RoomService calls honor skip_verify_tls when the SFU
-    /// sits behind TLS with an untrusted certificate — as deployed by ESS —
-    /// and are rejected without it.
-    #[tokio::test]
-    async fn test_room_service_client_skip_verify_tls() {
-        use prost::Message;
-        let room = livekit_protocol::Room {
-            sid: "room-sid-1".into(),
-            ..Default::default()
-        };
-        let response = room.encode_to_vec();
-        let router = Router::new().route(
-            "/{*path}",
-            any(move || {
-                let response = response.clone();
-                async move {
-                    http::Response::builder()
-                        .status(http::StatusCode::OK)
-                        .header(http::header::CONTENT_TYPE, "application/protobuf")
-                        .body(axum::body::Body::from(response))
-                        .unwrap()
-                }
-            }),
-        );
-        let addr = test_support::spawn_https_server(router).await;
-        let lk_url = format!("wss://127.0.0.1:{}", addr.port());
-
-        // With TLS verification, the self-signed server must be rejected.
-        let client = RealDeps::default().new_room_service_client(&lk_url, "devkey", "secret");
-        let err = client
-            .create_room(CreateRoomParams::default())
-            .await
-            .expect_err("create_room should fail against an untrusted certificate");
-        assert!(
-            err.to_string().contains("failed to execute the request"),
-            "unexpected error: {err}"
-        );
-
-        // With skip_verify_tls, the call must succeed.
-        let client = RealDeps {
-            skip_verify_tls: true,
-        }
-        .new_room_service_client(&lk_url, "devkey", "secret");
-        let info = client
-            .create_room(CreateRoomParams::default())
-            .await
-            .expect("create_room failed");
-        assert_eq!(info.sid, "room-sid-1");
-    }
-
-    /// Verifies that GetParticipant reaches the prefixed endpoint and that a
-    /// twirp not_found error surfaces as participant-absent (Ok(false)) via
-    /// participant_exists.
-    #[tokio::test]
-    async fn test_room_service_client_get_participant_via_prefix() {
-        use prost::Message;
-
-        // Present: 200 with a ParticipantInfo body.
-        let participant = livekit_protocol::ParticipantInfo::default();
-        let (server, captured) =
-            spawn_twirp_server(participant.encode_to_vec(), http::StatusCode::OK).await;
-        let auth = LiveKitAuth {
-            key: "devkey".into(),
-            secret: "secret".into(),
-            lk_url: format!("{}/livekit/sfu", server.url),
-        };
-        let exists = RealDeps::default()
-            .participant_exists(
-                &auth,
-                &LiveKitRoomAlias("r".into()),
-                &LiveKitIdentity("i".into()),
-            )
-            .await
-            .expect("participant_exists failed");
-        assert!(exists, "expected participant present");
-        assert_eq!(
-            captured.lock().unwrap().0,
-            "/livekit/sfu/twirp/livekit.RoomService/GetParticipant",
-            "path prefix must be preserved"
-        );
-
-        // Absent: twirp not_found error maps to Ok(false).
-        let (server, _captured) = spawn_twirp_server(
-            br#"{"code":"not_found","msg":"participant does not exist"}"#.to_vec(),
-            http::StatusCode::NOT_FOUND,
-        )
-        .await;
-        let auth = LiveKitAuth {
-            key: "devkey".into(),
-            secret: "secret".into(),
-            lk_url: format!("{}/livekit/sfu", server.url),
-        };
-        let exists = RealDeps::default()
-            .participant_exists(
-                &auth,
-                &LiveKitRoomAlias("r".into()),
-                &LiveKitIdentity("i".into()),
-            )
-            .await
-            .expect("participant_exists failed");
-        assert!(!exists, "expected participant confirmed absent");
-
-        // Server error: presence unknown, surfaced as Err.
-        let (server, _captured) = spawn_twirp_server(
-            br#"{"code":"internal","msg":"boom"}"#.to_vec(),
-            http::StatusCode::INTERNAL_SERVER_ERROR,
-        )
-        .await;
-        let auth = LiveKitAuth {
-            key: "devkey".into(),
-            secret: "secret".into(),
-            lk_url: format!("{}/livekit/sfu", server.url),
-        };
-        let result = RealDeps::default()
-            .participant_exists(
-                &auth,
-                &LiveKitRoomAlias("r".into()),
-                &LiveKitIdentity("i".into()),
-            )
-            .await;
-        assert!(
-            result.is_err(),
-            "expected transport/server error, got {result:?}"
         );
     }
 

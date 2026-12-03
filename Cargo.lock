@@ -1372,7 +1372,6 @@ dependencies = [
  "jsonwebtoken 11.1.0",
  "livekit-api",
  "livekit-protocol",
- "prost",
  "rand 0.10.3",
  "rcgen",
  "redis",

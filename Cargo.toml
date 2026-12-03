@@ -22,10 +22,8 @@ path = "src/bin/healthcheck.rs"
 appservice-ping-trigger = []
 
 [dependencies]
-livekit-api = { version = "0.9", features = ["rustls-tls-native-roots"] }
+livekit-api = { version = "0.9", features = ["services", "rustls-tls-native-roots"] }
 livekit-protocol = "0.8"
-# Must match livekit-protocol's prost version.
-prost = "0.14"
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
