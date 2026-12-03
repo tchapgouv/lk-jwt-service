@@ -706,6 +706,82 @@ async fn test_unknown_endpoint_is_unrecognized() {
     handler.close().await;
 }
 
+// :TCHAP:
+// ── /ws_check ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_ws_check() {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let deps = HandlerTestDeps {
+        exchange_openid_userinfo_fn: Some(Box::new(|token| match token.access_token.as_str() {
+            "valid" => Ok(UserInfo {
+                sub: format!("@user:{}", token.matrix_server_name),
+            }),
+            _ => Err("M_UNAUTHORIZED: no".into()),
+        })),
+        ..Default::default()
+    };
+    let handler = new_handler_with(deps, &["example.com"], None);
+    let server = crate::helper::test_support::spawn_http_server(handler.prepare_router()).await;
+    let url = format!("{}/ws_check", server.url.replacen("http", "ws", 1));
+
+    let connect = |protocols: &str, query: &str| {
+        let mut request = format!("{url}?{query}").into_client_request().unwrap();
+        request.headers_mut().insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            protocols.parse().unwrap(),
+        );
+        tokio_tungstenite::connect_async(request)
+    };
+    let user = "matrix_server_name=example.com&claimed_user_id=@user:example.com";
+
+    let (mut socket, resp) = connect("tchap.ws_check, valid", user).await.unwrap();
+    assert_eq!(
+        resp.headers()[http::header::SEC_WEBSOCKET_PROTOCOL],
+        "tchap.ws_check"
+    );
+    let answer = socket.next().await.unwrap().unwrap();
+    assert_eq!(answer.into_text().unwrap().as_str(), "ok");
+    assert!(socket.next().await.unwrap().unwrap().is_close());
+
+    // A request that fails the check is refused before the WebSocket is opened.
+    for (protocols, query, want_status, want) in [
+        ("tchap.ws_check, invalid", user, 401, "M_UNAUTHORIZED"),
+        (
+            "tchap.ws_check, valid",
+            "matrix_server_name=example.com&claimed_user_id=@other:example.com",
+            401,
+            "M_UNAUTHORIZED",
+        ),
+        (
+            "tchap.ws_check, valid",
+            "matrix_server_name=example.com",
+            400,
+            "M_MISSING_PARAM",
+        ),
+        ("tchap.ws_check", user, 400, "M_MISSING_PARAM"),
+        // The access token is not read from the query.
+        (
+            "tchap.ws_check",
+            "access_token=valid&matrix_server_name=example.com&claimed_user_id=@user:example.com",
+            400,
+            "M_MISSING_PARAM",
+        ),
+    ] {
+        let err = connect(protocols, query).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(resp) = err else {
+            panic!("{protocols} {query}: {err}");
+        };
+        assert_eq!(resp.status(), want_status, "{protocols} {query}");
+        let body: MatrixErrorBody = serde_json::from_slice(resp.body().as_ref().unwrap()).unwrap();
+        assert_eq!(body.errcode, want, "{protocols} {query}");
+    }
+    handler.close().await;
+}
+// end :TCHAP:
+
 // ── Handler unit tests ────────────────────────────────────────────────────────
 
 #[tokio::test]

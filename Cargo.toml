@@ -30,7 +30,7 @@ prost = "0.14"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -63,4 +63,5 @@ jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
 temp-env = "0.3"
 http-body-util = "0.1"
 rcgen = "0.14"
+tokio-tungstenite = "0.30"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
