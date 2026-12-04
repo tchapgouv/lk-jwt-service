@@ -59,19 +59,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          # :TCHAP: the notes point to the tchapgouv image instead of the element-hq one
           cat > notes.md <<'EOF'
           ## Docker image
 
-          The service is available as a Docker image from the [GitHub Container Registry](https://github.com/element-hq/lk-jwt-service/pkgs/container/lk-jwt-service).
+          The service is available as a Docker image from the [GitHub Container Registry](https://github.com/tchapgouv/lk-jwt-service/pkgs/container/lk-jwt-service).
 
           ```
-          docker pull ghcr.io/element-hq/lk-jwt-service:__IMAGE_VERSION__
+          docker pull ghcr.io/tchapgouv/lk-jwt-service:__IMAGE_VERSION__
           ```
 
           ## Precompiled binaries
 
           The service is available as static precompiled binaries for amd64 and arm64 on linux attached to this release below.
           EOF
+          # end :TCHAP:
           sed -i "s/__IMAGE_VERSION__/$IMAGE_VERSION/" notes.md
           gh release create "$TAG" \
             --draft \
