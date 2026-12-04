@@ -12,12 +12,13 @@ use std::time::Duration;
 
 #[cfg(feature = "appservice-ping-trigger")]
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use chrono::Utc;
-use http::{HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use livekit_api::access_token::{AccessToken, TokenVerifier, VideoGrants};
 use livekit_api::webhooks::WebhookReceiver;
 use subtle::ConstantTimeEq;
@@ -44,7 +45,7 @@ use crate::requests::{
     DelegateDelayedLeaveCsRequest, DelegateDelayedLeaveRequest, DelegateDelayedLeaveResponse,
     GET_TOKEN_CS_PATH, GET_TOKEN_CS_UNSTABLE_PATH, GET_TOKEN_SS_PATH, GET_TOKEN_SS_UNSTABLE_PATH,
     GetTokenCsRequest, GetTokenCsResponse, GetTokenSsRequest, GetTokenSsResponse, LegacySfuRequest,
-    MatrixErrorBody, MatrixErrorResponse, OpenIdTokenType, SfuRequest, SfuResponse,
+    MatrixErrorBody, MatrixErrorResponse, OpenIdTokenType, SfuRequest, SfuResponse, WsCheckRequest,
 };
 use crate::store::{Store, StoredJob};
 
@@ -93,6 +94,12 @@ const ORIGIN_HEADER: &str = "X-Matrix-Origin";
 /// specific reason, such as which party isn't joined to the room, is only
 /// logged.
 const FORBIDDEN_MSG: &str = "Access to this room is not permitted";
+
+// :TCHAP:
+/// The /ws_check subprotocol. The client sends the access token as a second
+/// one, as the WebSocket handshake has no body and URLs get logged.
+const WS_CHECK_PROTOCOL: &str = "tchap.ws_check";
+// end :TCHAP:
 
 /// A 403 M_FORBIDDEN carrying [`FORBIDDEN_MSG`].
 fn forbidden() -> MatrixErrorResponse {
@@ -1403,7 +1410,10 @@ impl Handler {
                 any(handle_delegate_delayed_leave),
             )
             .route("/sfu_webhook", any(handle_sfu_webhook))
-            .route("/healthz", any(healthcheck));
+            .route("/healthz", any(healthcheck))
+            // :TCHAP:
+            .route("/ws_check", any(handle_ws_check));
+        // end :TCHAP:
 
         if self.app_service_config.is_set_up() {
             router = router
@@ -1647,6 +1657,48 @@ async fn healthcheck(req: Request) -> Response {
         StatusCode::METHOD_NOT_ALLOWED.into_response()
     }
 }
+
+// :TCHAP:
+/// Handles /ws_check requests: checks that WebSockets get through. The user is
+/// verified before the WebSocket is opened, which then gets "ok" and is closed.
+async fn handle_ws_check(
+    State(handler): State<Arc<Handler>>,
+    upgrade: WebSocketUpgrade,
+    headers: HeaderMap,
+    Query(WsCheckRequest {
+        matrix_server_name,
+        claimed_user_id,
+    }): Query<WsCheckRequest>,
+) -> Response {
+    debug!("Handler: new ws_check request");
+
+    // The access token is the second subprotocol (next to WS_CHECK_PROTOCOL).
+    let access_token = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .find(|protocol| *protocol != WS_CHECK_PROTOCOL)
+        .unwrap_or_default()
+        .to_owned();
+    let token = OpenIdTokenType {
+        access_token,
+        matrix_server_name,
+        ..Default::default()
+    };
+    if let Err(err) = handler.verify_openid_token(&token, &claimed_user_id).await {
+        return matrix_error_into_response(&err);
+    }
+    upgrade
+        // Browsers fail the connection if no offered subprotocol is chosen.
+        .protocols([WS_CHECK_PROTOCOL])
+        .on_upgrade(async |mut socket: WebSocket| {
+            let _ = socket.send(Message::Text("ok".into())).await;
+            let _ = socket.send(Message::Close(None)).await;
+        })
+}
+// end :TCHAP:
 
 /// Handles /appservice-ping requests.
 #[cfg(feature = "appservice-ping-trigger")]

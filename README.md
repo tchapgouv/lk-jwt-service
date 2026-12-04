@@ -303,6 +303,18 @@ server {
     }
 }
 ```
+<!-- TCHAP -->
+## 🩺 WebSocket Check
+
+`/ws_check` tells a client whether its network lets WebSockets through:
+
+1. the client opens a WebSocket on `/ws_check?matrix_server_name=...&claimed_user_id=@user:example.com`, with the
+   OpenID access token returned by its homeserver as a second subprotocol, so that it stays out of the logged URLs:
+   `new WebSocket(url, ["tchap.ws_check", accessToken])`;
+2. the service verifies the user before opening the WebSocket: if it fails, it refuses with an HTTP error, otherwise
+   it opens it, sends `ok` and closes it.
+
+<!-- end TCHAP -->
 
 ## 📌 Do Not Forget to Update Your Matrix Site's `.well-known/matrix/client`
 

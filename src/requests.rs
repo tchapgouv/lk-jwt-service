@@ -122,6 +122,15 @@ pub struct SfuResponse {
     pub jwt: String,
 }
 
+// :TCHAP:
+/// The query parameters of the /ws_check endpoint.
+#[derive(Deserialize)]
+pub struct WsCheckRequest {
+    pub matrix_server_name: String,
+    pub claimed_user_id: String,
+}
+// end :TCHAP:
+
 /// Request body of the `/rtc/livekit/get_token` endpoint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GetTokenCsRequest {
