@@ -1140,23 +1140,6 @@ impl Handler {
         })
     }
 
-    // :TCHAP:
-    pub(crate) async fn process_ws_check_request(
-        &self,
-        req: &WsCheckRequest,
-    ) -> Result<(), MatrixErrorResponse> {
-        req.validate()?;
-        let token: OpenIdTokenType = OpenIdTokenType {
-            access_token: req.access_token.clone(),
-            matrix_server_name: req.matrix_server_name.clone(),
-            ..Default::default()
-        };
-        self.verify_openid_token(&token, &req.claimed_user_id)
-            .await?;
-        Ok(())
-    }
-    // end :TCHAP:
-
     /// Processes `/rtc/livekit/get_token` C-S requests.
     pub(crate) async fn process_get_token_cs_request(
         &self,
@@ -1696,7 +1679,18 @@ async fn handle_ws_check(
         .find(|protocol| *protocol != WS_CHECK_PROTOCOL)
         .unwrap_or_default()
         .to_owned();
-    if let Err(err) = handler.process_ws_check_request(&req).await {
+    if let Err(err) = req.validate() {
+        return matrix_error_into_response(&err);
+    }
+    let token = OpenIdTokenType {
+        access_token: req.access_token,
+        matrix_server_name: req.matrix_server_name,
+        ..Default::default()
+    };
+    if let Err(err) = handler
+        .verify_openid_token(&token, &req.claimed_user_id)
+        .await
+    {
         return matrix_error_into_response(&err);
     }
     upgrade
