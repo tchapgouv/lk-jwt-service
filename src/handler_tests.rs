@@ -747,27 +747,25 @@ async fn test_ws_check() {
     assert!(socket.next().await.unwrap().unwrap().is_close());
 
     // A request that fails the check is refused before the WebSocket is opened.
-    for (protocols, query, want_status, want) in [
-        ("tchap.ws_check, invalid", user, 401, "M_UNAUTHORIZED"),
+    for (protocols, query, want_status) in [
+        ("tchap.ws_check, invalid", user, 401),
         (
             "tchap.ws_check, valid",
             "matrix_server_name=example.com&claimed_user_id=@other:example.com",
             401,
-            "M_UNAUTHORIZED",
         ),
+        // A missing query parameter is refused by axum.
         (
             "tchap.ws_check, valid",
             "matrix_server_name=example.com",
             400,
-            "M_MISSING_PARAM",
         ),
-        ("tchap.ws_check", user, 400, "M_MISSING_PARAM"),
+        ("tchap.ws_check", user, 401),
         // The access token is not read from the query.
         (
             "tchap.ws_check",
             "access_token=valid&matrix_server_name=example.com&claimed_user_id=@user:example.com",
-            400,
-            "M_MISSING_PARAM",
+            401,
         ),
     ] {
         let err = connect(protocols, query).await.unwrap_err();
@@ -775,8 +773,6 @@ async fn test_ws_check() {
             panic!("{protocols} {query}: {err}");
         };
         assert_eq!(resp.status(), want_status, "{protocols} {query}");
-        let body: MatrixErrorBody = serde_json::from_slice(resp.body().as_ref().unwrap()).unwrap();
-        assert_eq!(body.errcode, want, "{protocols} {query}");
     }
     handler.close().await;
 }

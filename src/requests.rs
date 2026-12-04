@@ -123,14 +123,10 @@ pub struct SfuResponse {
 }
 
 // :TCHAP:
-#[derive(Clone, Default, Deserialize)]
+/// The query parameters of the /ws_check endpoint.
+#[derive(Deserialize)]
 pub struct WsCheckRequest {
-    /// Read from `Sec-WebSocket-Protocol`, to keep it out of logged URLs.
-    #[serde(skip)]
-    pub access_token: String,
-    #[serde(default)]
     pub matrix_server_name: String,
-    #[serde(default)]
     pub claimed_user_id: String,
 }
 // end :TCHAP:
@@ -405,26 +401,6 @@ impl SfuRequest {
         Ok(())
     }
 }
-
-// :TCHAP:
-impl WsCheckRequest {
-    /// Checks that no query parameter is missing.
-    pub fn validate(&self) -> Result<(), MatrixErrorResponse> {
-        if self.access_token.is_empty()
-            || self.matrix_server_name.is_empty()
-            || self.claimed_user_id.is_empty()
-        {
-            return Err(MatrixErrorResponse {
-                status: 400,
-                errcode: "M_MISSING_PARAM".into(),
-                err: "The request is missing `access_token`, `matrix_server_name` or `claimed_user_id`"
-                    .into(),
-            });
-        }
-        Ok(())
-    }
-}
-// end :TCHAP:
 
 impl LegacySfuRequest {
     pub fn validate(&self) -> Result<(), MatrixErrorResponse> {

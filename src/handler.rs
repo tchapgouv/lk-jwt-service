@@ -1665,12 +1665,15 @@ async fn handle_ws_check(
     State(handler): State<Arc<Handler>>,
     upgrade: WebSocketUpgrade,
     headers: HeaderMap,
-    Query(mut req): Query<WsCheckRequest>,
+    Query(WsCheckRequest {
+        matrix_server_name,
+        claimed_user_id,
+    }): Query<WsCheckRequest>,
 ) -> Response {
     debug!("Handler: new ws_check request");
 
-    // The access token is the second subprotocol, next to WS_CHECK_PROTOCOL.
-    req.access_token = headers
+    // The access token is the second subprotocol (next to WS_CHECK_PROTOCOL).
+    let access_token = headers
         .get(header::SEC_WEBSOCKET_PROTOCOL)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
@@ -1679,18 +1682,12 @@ async fn handle_ws_check(
         .find(|protocol| *protocol != WS_CHECK_PROTOCOL)
         .unwrap_or_default()
         .to_owned();
-    if let Err(err) = req.validate() {
-        return matrix_error_into_response(&err);
-    }
     let token = OpenIdTokenType {
-        access_token: req.access_token,
-        matrix_server_name: req.matrix_server_name,
+        access_token,
+        matrix_server_name,
         ..Default::default()
     };
-    if let Err(err) = handler
-        .verify_openid_token(&token, &req.claimed_user_id)
-        .await
-    {
+    if let Err(err) = handler.verify_openid_token(&token, &claimed_user_id).await {
         return matrix_error_into_response(&err);
     }
     upgrade
