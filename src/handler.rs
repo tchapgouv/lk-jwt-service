@@ -213,6 +213,10 @@ pub struct Handler {
     job_restarted_tx: mpsc::Sender<JobRestartedRequest>,
     add_job_tx: mpsc::Sender<AddJobRequest>,
     pub(crate) sfu_event_tx: mpsc::Sender<SfuEventRequest>,
+    // :TCHAP:
+    /// LIVEKIT_WS_CHECK_SKIP_AUTH=true: /ws_check answers "ok" without verifying the user.
+    ws_check_skip_auth: bool,
+    // end :TCHAP:
 }
 
 impl Handler {
@@ -287,6 +291,10 @@ impl Handler {
             job_restarted_tx,
             add_job_tx,
             sfu_event_tx,
+            // :TCHAP:
+            ws_check_skip_auth: std::env::var("LIVEKIT_WS_CHECK_SKIP_AUTH")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true")),
+            // end :TCHAP:
         });
         (
             handler,
@@ -1687,7 +1695,9 @@ async fn handle_ws_check(
         matrix_server_name,
         ..Default::default()
     };
-    if let Err(err) = handler.verify_openid_token(&token, &claimed_user_id).await {
+    if !handler.ws_check_skip_auth
+        && let Err(err) = handler.verify_openid_token(&token, &claimed_user_id).await
+    {
         return matrix_error_into_response(&err);
     }
     upgrade
